@@ -26,7 +26,8 @@ export type IssueCode =
   | 'SELF_INTERSECT'
   | 'EDGE_MULTI_FACE'
   | 'EDGE_SAME_DIR'
-  | 'VERTEX_LINK_SPLIT';
+  | 'VERTEX_LINK_SPLIT'
+  | 'CUT_DEGENERATE';
 
 export interface Issue {
   code: IssueCode;

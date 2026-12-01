@@ -40,7 +40,8 @@ export type OpResult =
   | { ok: true; mesh: Mesh; log: OpLog; newSelection: { vertices: number[]; faces: number[] } }
   | { ok: false; issues: Issue[]; log?: OpLog };
 
-function mkLog(m: Mesh, detail: string): OpLog {
+/** 按候选网格当前邻接生成工作日志（剖切等新操作共用同一统计口径）。 */
+export function mkLog(m: Mesh, detail: string): OpLog {
   const stats = adjacencyStats(buildEdgeMap(m));
   return { edgesRebuilt: stats.edgeCount, boundaryEdges: stats.boundaryEdgeCount, sharedEdges: stats.sharedEdgeCount, detail };
 }

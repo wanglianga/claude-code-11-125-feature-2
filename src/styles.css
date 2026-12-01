@@ -75,3 +75,7 @@ ul.projects li .hint { flex: 1; margin: 0; }
 .logline.ok { color: #7ce38b; }
 .logline.err { color: #ff8f8f; }
 .logline.info { color: #8ea2d8; }
+.ok-text { color: #7ce38b; }
+.err-text { color: #ff8f8f; }
+button.primary { background: #2f6fed; border-color: #4c82f5; }
+button.primary:hover:not(:disabled) { background: #3b7bff; }

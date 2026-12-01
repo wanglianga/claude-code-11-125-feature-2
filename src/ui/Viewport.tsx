@@ -6,9 +6,10 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { Mesh } from '../mesh/types';
+import { Mesh, Vec3, cross, dot, norm, scale, sub } from '../mesh/types';
 import { Selection } from '../mesh/history';
 import { buildEdgeMap } from '../mesh/validate';
+import type { CutPlane } from '../mesh/cut';
 
 export type PickMode = 'vertex' | 'face';
 
@@ -19,6 +20,10 @@ interface ViewportProps {
   fitSignal: number;
   onPick: (kind: PickMode, id: number, additive: boolean) => void;
   onClearSelection: () => void;
+  /** 未提交的剖切预览：与正式模型同时显示但绝不替换它，取消/确认后即销毁。 */
+  previewMesh?: Mesh | null;
+  /** 预览对应的剖切平面，用于绘制平面 gizmo 与保留侧法向箭头。 */
+  previewPlane?: CutPlane | null;
 }
 
 const COL_FACE = new THREE.Color('#7d88a3');
@@ -27,6 +32,8 @@ const COL_EDGE = new THREE.Color('#2b3245');
 const COL_EDGE_BOUNDARY = new THREE.Color('#22d3ee');
 const COL_VTX = new THREE.Color('#e8ecf5');
 const COL_VTX_SEL = new THREE.Color('#ffb020');
+const COL_PREVIEW = new THREE.Color('#46d39a');
+const COL_PLANE = new THREE.Color('#f472b6');
 
 /** 把面环投影到 2D（丢延伸最小轴）并用 earcut 三角化，返回三角形顶点索引。 */
 function triangulate(loop: THREE.Vector3[]): number[] {
@@ -44,12 +51,13 @@ function triangulate(loop: THREE.Vector3[]): number[] {
   return THREE.ShapeUtils.triangulateShape(pts2, []).flat();
 }
 
-export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSelection }: ViewportProps) {
+export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSelection, previewMesh = null, previewPlane = null }: ViewportProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const faceGroupRef = useRef<THREE.Group | null>(null);
+  const previewGroupRef = useRef<THREE.Group | null>(null);
   const pointsRef = useRef<THREE.Points | null>(null);
   const vidListRef = useRef<number[]>([]);
   const raycasterRef = useRef(new THREE.Raycaster());
@@ -92,10 +100,15 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
     const faceGroup = new THREE.Group();
     scene.add(faceGroup);
 
+    const previewGroup = new THREE.Group();
+    previewGroup.name = 'preview';
+    scene.add(previewGroup);
+
     sceneRef.current = scene;
     cameraRef.current = camera;
     controlsRef.current = controls;
     faceGroupRef.current = faceGroup;
+    previewGroupRef.current = previewGroup;
 
     // 自适应尺寸
     const resize = () => {
@@ -271,6 +284,82 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
     scene.add(points);
     pointsRef.current = points;
   }, [mesh, selection]);
+
+  // 未提交预览：独立 Group，绝不改动 faceGroup 里的正式模型；
+  // 取消/确认导致 previewMesh 变 null 时整体清空，不会留下半切模型。
+  useEffect(() => {
+    const group = previewGroupRef.current;
+    if (!group) return;
+    group.clear();
+
+    if (previewMesh) {
+      for (const f of previewMesh.faces.values()) {
+        const pts = f.loop.map((id) => new THREE.Vector3(...previewMesh.vertices.get(id)!.p));
+        const tris = triangulate(pts);
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        geo.setIndex(tris);
+        geo.computeVertexNormals();
+        const mat = new THREE.MeshStandardMaterial({
+          color: COL_PREVIEW, transparent: true, opacity: 0.55,
+          flatShading: true, side: THREE.DoubleSide, depthWrite: false,
+        });
+        group.add(new THREE.Mesh(geo, mat));
+      }
+      const em = buildEdgeMap(previewMesh);
+      const pos: number[] = [];
+      for (const e of em.values()) {
+        const a = previewMesh.vertices.get(e.a)!.p;
+        const b = previewMesh.vertices.get(e.b)!.p;
+        pos.push(...a, ...b);
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      group.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: COL_PREVIEW })));
+    }
+
+    if (previewPlane) {
+      // 以正式模型包围盒中心在平面上的投影为中心，铺一块略大于模型的半透明方片
+      const box = new THREE.Box3();
+      for (const v of mesh.vertices.values()) box.expandByPoint(new THREE.Vector3(...v.p));
+      const center = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
+      const n: Vec3 = norm(previewPlane.n);
+      const d = previewPlane.d;
+      const ref: Vec3 = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+      const e1 = norm(sub(ref, scale(n, dot(ref, n))));
+      const e2 = norm(cross(n, e1));
+      const c: Vec3 = (() => {
+        const cv: Vec3 = [center.x, center.y, center.z];
+        const t = d - dot(cv, n); // 中心到平面的有向距离
+        return [cv[0] + n[0] * t, cv[1] + n[1] * t, cv[2] + n[2] * t];
+      })();
+      const size = box.isEmpty() ? 2 : Math.max(...box.getSize(new THREE.Vector3()).toArray()) * 1.6;
+      const quad = new THREE.BufferGeometry();
+      const corners = [
+        [c[0] - e1[0] * size / 2 - e2[0] * size / 2, c[1] - e1[1] * size / 2 - e2[1] * size / 2, c[2] - e1[2] * size / 2 - e2[2] * size / 2],
+        [c[0] + e1[0] * size / 2 - e2[0] * size / 2, c[1] + e1[1] * size / 2 - e2[1] * size / 2, c[2] + e1[2] * size / 2 - e2[2] * size / 2],
+        [c[0] + e1[0] * size / 2 + e2[0] * size / 2, c[1] + e1[1] * size / 2 + e2[1] * size / 2, c[2] + e1[2] * size / 2 + e2[2] * size / 2],
+        [c[0] - e1[0] * size / 2 + e2[0] * size / 2, c[1] - e1[1] * size / 2 + e2[1] * size / 2, c[2] - e1[2] * size / 2 + e2[2] * size / 2],
+      ].flat();
+      quad.setAttribute('position', new THREE.Float32BufferAttribute(corners, 3));
+      quad.setIndex([0, 1, 2, 0, 2, 3]);
+      group.add(new THREE.Mesh(
+        quad,
+        new THREE.MeshBasicMaterial({ color: COL_PLANE, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false }),
+      ));
+      const linePos = [corners[0], corners[1], corners[2], corners[3], corners[0], corners[1], corners[1], corners[2], corners[2], corners[3], corners[3], corners[0]];
+      const lg = new THREE.BufferGeometry();
+      lg.setAttribute('position', new THREE.Float32BufferAttribute(linePos, 3));
+      group.add(new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: COL_PLANE })));
+      // 保留侧法向箭头（+n）
+      const arrow = new THREE.ArrowHelper(
+        new THREE.Vector3(...n),
+        new THREE.Vector3(...c),
+        size * 0.45,
+        COL_PLANE.getHex(), size * 0.08, size * 0.05,
+      );
+      group.add(arrow);
+    }
+  }, [previewMesh, previewPlane, mesh]);
 
   return <div ref={mountRef} className="viewport" data-mode={mode} />;
 }
